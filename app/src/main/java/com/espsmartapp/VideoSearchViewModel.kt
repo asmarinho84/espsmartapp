@@ -8,6 +8,8 @@ import android.speech.RecognizerIntent
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -17,6 +19,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
+import java.net.URLEncoder
 import java.text.Normalizer
 import java.util.Locale
 import java.util.UUID
@@ -33,6 +36,7 @@ data class CatalogUiState(
     val isScanningTvs: Boolean = false,
     val isResolvingStream: Boolean = false,
     val isImportingList: Boolean = false,
+    val isSearchingOnline: Boolean = false,
     val activeProxyUrl: String? = null,
     val activeTitle: String? = null,
     val statusMessage: String = "Proxy local ativo na porta 8766"
@@ -46,6 +50,8 @@ class VideoSearchViewModel(application: Application) : AndroidViewModel(applicat
 
     private val _uiState = MutableStateFlow(CatalogUiState())
     val uiState: StateFlow<CatalogUiState> = _uiState.asStateFlow()
+
+    private var onlineSearchJob: Job? = null
 
     init {
         proxyServer.start()
@@ -239,6 +245,123 @@ class VideoSearchViewModel(application: Application) : AndroidViewModel(applicat
     fun onSearchQueryChanged(query: String) {
         _uiState.update { it.copy(searchQuery = query) }
         applyFilters()
+
+        onlineSearchJob?.cancel()
+        val trimmed = query.trim()
+        if (trimmed.length >= 2 && _uiState.value.filteredItems.isEmpty()) {
+            onlineSearchJob = viewModelScope.launch(Dispatchers.IO) {
+                delay(500)
+                searchCatalogOnline(trimmed)
+            }
+        }
+    }
+
+    private fun searchCatalogOnline(term: String) {
+        _uiState.update {
+            it.copy(isSearchingOnline = true, statusMessage = "Buscando '$term' no catálogo online...")
+        }
+        try {
+            val encoded = URLEncoder.encode(term, "UTF-8")
+            val apiUrl = "https://itunes.apple.com/search?term=$encoded&media=movie&entity=movie&country=BR&limit=15"
+            val conn = (URL(apiUrl).openConnection() as HttpURLConnection).apply {
+                connectTimeout = 6000
+                readTimeout = 8000
+            }
+            val body = conn.inputStream.bufferedReader(Charsets.UTF_8).readText()
+            conn.disconnect()
+
+            val resultsArray = JSONObject(body).optJSONArray("results") ?: JSONArray()
+            val foundItems = mutableListOf<VideoCatalogItem>()
+
+            for (i in 0 until resultsArray.length()) {
+                val obj = resultsArray.optJSONObject(i) ?: continue
+                val title = obj.optString("trackName").ifBlank { obj.optString("collectionName") }
+                if (title.isBlank()) continue
+                val year = obj.optString("releaseDate").take(4).toIntOrNull()
+                val genre = obj.optString("primaryGenreName").takeIf { it.isNotBlank() }?.let { listOf(it) } ?: emptyList()
+                val previewUrl = obj.optString("previewUrl")
+                val slug = normalize(title).replace(Regex("[^a-z0-9]+"), "-")
+
+                val options = buildList {
+                    if (previewUrl.isNotBlank()) {
+                        add(
+                            StreamOption(
+                                id = "${UUID.randomUUID()}_p",
+                                label = "Prévia / Stream Direto (MP4)",
+                                url = previewUrl,
+                                provider = StreamerProvider.DIRETO,
+                                playerType = PlayerType.MP4
+                            )
+                        )
+                    }
+                    add(
+                        StreamOption(
+                            id = "${UUID.randomUUID()}_ef",
+                            label = "EmbedFlix Player",
+                            url = "https://embedflix.net/v/$slug",
+                            provider = StreamerProvider.EMBEDFLIX,
+                            playerType = PlayerType.EMBED
+                        )
+                    )
+                    add(
+                        StreamOption(
+                            id = "${UUID.randomUUID()}_pt",
+                            label = "PlayerTV Stream",
+                            url = "https://playertv.net/e/$slug",
+                            provider = StreamerProvider.PLAYERTV,
+                            playerType = PlayerType.EMBED
+                        )
+                    )
+                    add(
+                        StreamOption(
+                            id = "${UUID.randomUUID()}_uf",
+                            label = "UauFlix Server",
+                            url = "https://uauflix.com/v/$slug",
+                            provider = StreamerProvider.UAUFLIX,
+                            playerType = PlayerType.EMBED
+                        )
+                    )
+                }
+
+                foundItems.add(
+                    VideoCatalogItem(
+                        id = obj.optString("trackId", UUID.randomUUID().toString()),
+                        title = if (year != null) "$title ($year)" else title,
+                        category = "Filmes",
+                        genres = genre,
+                        year = year,
+                        streams = options
+                    )
+                )
+            }
+
+            if (foundItems.isNotEmpty()) {
+                val existingIds = _uiState.value.allItems.map { it.id }.toSet()
+                val merged = _uiState.value.allItems + foundItems.filterNot { it.id in existingIds }
+                _uiState.update {
+                    it.copy(
+                        allItems = merged,
+                        isSearchingOnline = false,
+                        statusMessage = "${foundItems.size} título(s) encontrado(s) para '$term'"
+                    )
+                }
+                applyFilters()
+            } else {
+                _uiState.update {
+                    it.copy(
+                        isSearchingOnline = false,
+                        statusMessage = "Nenhum título encontrado para '$term'"
+                    )
+                }
+            }
+        } catch (e: Exception) {
+            _uiState.update {
+                it.copy(
+                    isSearchingOnline = false,
+                    statusMessage = "Falha na busca online: ${e.message}"
+                )
+            }
+        }
     }
 
     fun onCategorySelected(category: String) {
@@ -253,7 +376,7 @@ class VideoSearchViewModel(application: Application) : AndroidViewModel(applicat
 
     fun scanTvs() {
         if (_uiState.value.isScanningTvs) return
-        _uiState.update { it.copy(isScanningTvs = true, statusMessage = "Procurando Smart TVs no Wi-Fi...") }
+        _uiState.update { it.copy(isScanningTvs = true, statusMessage = "Procurando Chromecast e TVs no Wi-Fi...") }
         viewModelScope.launch(Dispatchers.IO) {
             val found = tvCastManager.discoverSmartTvs()
             _uiState.update { state ->
@@ -266,9 +389,9 @@ class VideoSearchViewModel(application: Application) : AndroidViewModel(applicat
                     selectedTv = currentSelected,
                     isScanningTvs = false,
                     statusMessage = if (found.isEmpty()) {
-                        "Nenhuma Smart TV DLNA encontrada. Proxy pronto em http://${NetworkUtils.getLocalWifiIpv4()}:8766"
+                        "Nenhum dispositivo encontrado. Proxy em http://${NetworkUtils.getLocalWifiIpv4()}:8766"
                     } else {
-                        "${found.size} TV(s) encontrada(s). Conectado a: ${currentSelected?.friendlyName}"
+                        "${found.size} dispositivo(s) encontrado(s): ${currentSelected?.friendlyName}"
                     }
                 )
             }
@@ -279,7 +402,7 @@ class VideoSearchViewModel(application: Application) : AndroidViewModel(applicat
         _uiState.update {
             it.copy(
                 selectedTv = device,
-                statusMessage = "TV selecionada: ${device.friendlyName}"
+                statusMessage = "Conectado a: ${device.friendlyName}"
             )
         }
     }
@@ -327,7 +450,7 @@ class VideoSearchViewModel(application: Application) : AndroidViewModel(applicat
                         isResolvingStream = false,
                         activeProxyUrl = proxyUrl,
                         activeTitle = title,
-                        statusMessage = "Sem TV selecionada. Link do proxy gerado: $proxyUrl"
+                        statusMessage = "Pronto em $proxyUrl (toque em Play/Player para abrir)"
                     )
                 }
                 return@launch
@@ -340,14 +463,14 @@ class VideoSearchViewModel(application: Application) : AndroidViewModel(applicat
                         isResolvingStream = false,
                         activeProxyUrl = proxyUrl,
                         activeTitle = title,
-                        statusMessage = "Espelhando '$title' em ${tv.friendlyName}"
+                        statusMessage = "Transmitindo '$title' para ${tv.friendlyName}"
                     )
                 } else {
                     it.copy(
                         isResolvingStream = false,
                         activeProxyUrl = proxyUrl,
                         activeTitle = title,
-                        statusMessage = "Falha ao enviar para TV: ${result.exceptionOrNull()?.message}"
+                        statusMessage = "Enviado para proxy ($proxyUrl) • TV: ${result.exceptionOrNull()?.message}"
                     )
                 }
             }
