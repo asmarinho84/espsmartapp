@@ -47,6 +47,7 @@ fun EspSmartScreen(vm: VideoSearchViewModel = viewModel()) {
 
     var showTvDialog by remember { mutableStateOf(false) }
     var showAddLinkDialog by remember { mutableStateOf(false) }
+    var showImportListDialog by remember { mutableStateOf(false) }
     var selectedItemForStreams by remember { mutableStateOf<VideoCatalogItem?>(null) }
 
     val voiceLauncher = rememberLauncherForActivityResult(
@@ -83,6 +84,9 @@ fun EspSmartScreen(vm: VideoSearchViewModel = viewModel()) {
                     IconButton(onClick = { filePickerLauncher.launch("video/*") }) {
                         Icon(Icons.Default.FolderOpen, contentDescription = "Vídeo Local")
                     }
+                    IconButton(onClick = { showImportListDialog = true }) {
+                        Icon(Icons.Default.PlaylistAdd, contentDescription = "Importar Lista")
+                    }
                     IconButton(onClick = { showAddLinkDialog = true }) {
                         Icon(Icons.Default.AddLink, contentDescription = "Adicionar Link")
                     }
@@ -110,7 +114,6 @@ fun EspSmartScreen(vm: VideoSearchViewModel = viewModel()) {
                 .padding(padding)
                 .padding(horizontal = 12.dp)
         ) {
-            // Barra de busca por texto e voz
             OutlinedTextField(
                 value = state.searchQuery,
                 onValueChange = vm::onSearchQueryChanged,
@@ -138,7 +141,6 @@ fun EspSmartScreen(vm: VideoSearchViewModel = viewModel()) {
 
             Spacer(Modifier.height(8.dp))
 
-            // Filtro de Categorias
             LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 items(state.categories) { category ->
                     FilterChip(
@@ -149,7 +151,6 @@ fun EspSmartScreen(vm: VideoSearchViewModel = viewModel()) {
                 }
             }
 
-            // Filtro de Streamers Disponíveis no App
             LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 item {
                     FilterChip(
@@ -173,7 +174,6 @@ fun EspSmartScreen(vm: VideoSearchViewModel = viewModel()) {
 
             Spacer(Modifier.height(6.dp))
 
-            // Barra de status e controle do proxy/TV
             Card(
                 colors = CardDefaults.cardColors(
                     containerColor = MaterialTheme.colorScheme.surfaceVariant
@@ -220,51 +220,59 @@ fun EspSmartScreen(vm: VideoSearchViewModel = viewModel()) {
                 }
             }
 
-            if (state.isResolvingStream) {
+            if (state.isResolvingStream || state.isImportingList) {
                 LinearProgressIndicator(modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp))
             }
 
             Spacer(Modifier.height(8.dp))
 
-            // Lista de vídeos filtrados
-            LazyColumn(
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-                contentPadding = PaddingValues(bottom = 16.dp)
-            ) {
-                items(state.filteredItems, key = { it.id }) { item ->
-                    Card(
-                        onClick = { selectedItemForStreams = item },
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Column(modifier = Modifier.padding(12.dp)) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text(
-                                    text = item.title,
-                                    style = MaterialTheme.typography.titleMedium,
-                                    fontWeight = FontWeight.SemiBold,
-                                    modifier = Modifier.weight(1f)
-                                )
-                                AssistChip(
-                                    onClick = { selectedItemForStreams = item },
-                                    label = { Text(item.category) }
-                                )
-                            }
+            if (state.filteredItems.isEmpty()) {
+                Box(
+                    modifier = Modifier.fillMaxSize(),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text("Nenhum resultado encontrado para o filtro atual.")
+                }
+            } else {
+                LazyColumn(
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    contentPadding = PaddingValues(bottom = 16.dp)
+                ) {
+                    items(state.filteredItems, key = { it.id }) { item ->
+                        Card(
+                            onClick = { selectedItemForStreams = item },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(modifier = Modifier.padding(12.dp)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = item.title,
+                                        style = MaterialTheme.typography.titleMedium,
+                                        fontWeight = FontWeight.SemiBold,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    AssistChip(
+                                        onClick = { selectedItemForStreams = item },
+                                        label = { Text(item.category) }
+                                    )
+                                }
 
-                            val providers = (item.streams + item.episodes.flatMap { it.streams })
-                                .map { it.provider.displayName }
-                                .distinct()
-                                .joinToString(" • ")
+                                val providers = (item.streams + item.episodes.flatMap { it.streams })
+                                    .map { it.provider.displayName }
+                                    .distinct()
+                                    .joinToString(" • ")
 
-                            if (providers.isNotEmpty()) {
-                                Text(
-                                    text = "Fontes: $providers",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.primary
-                                )
+                                if (providers.isNotEmpty()) {
+                                    Text(
+                                        text = "Fontes: $providers",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.primary
+                                    )
+                                }
                             }
                         }
                     }
@@ -273,7 +281,6 @@ fun EspSmartScreen(vm: VideoSearchViewModel = viewModel()) {
         }
     }
 
-    // Diálogo de escolha de Streamer / Episódio para espelhar
     selectedItemForStreams?.let { item ->
         AlertDialog(
             onDismissRequest = { selectedItemForStreams = null },
@@ -318,7 +325,6 @@ fun EspSmartScreen(vm: VideoSearchViewModel = viewModel()) {
         )
     }
 
-    // Diálogo de seleção de Smart TVs na rede Wi-Fi
     if (showTvDialog) {
         AlertDialog(
             onDismissRequest = { showTvDialog = false },
@@ -358,7 +364,35 @@ fun EspSmartScreen(vm: VideoSearchViewModel = viewModel()) {
         )
     }
 
-    // Diálogo para adicionar link direto ou embed de streamer
+    if (showImportListDialog) {
+        var listUrl by remember { mutableStateOf("") }
+        AlertDialog(
+            onDismissRequest = { showImportListDialog = false },
+            title = { Text("Importar Lista M3U ou JSON") },
+            text = {
+                OutlinedTextField(
+                    value = listUrl,
+                    onValueChange = { listUrl = it },
+                    label = { Text("URL da lista (.m3u / .json)") },
+                    singleLine = true
+                )
+            },
+            confirmButton = {
+                Button(onClick = {
+                    vm.importListFromUrl(listUrl)
+                    showImportListDialog = false
+                }) {
+                    Text("Importar")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showImportListDialog = false }) {
+                    Text("Cancelar")
+                }
+            }
+        )
+    }
+
     if (showAddLinkDialog) {
         var customTitle by remember { mutableStateOf("") }
         var customCategory by remember { mutableStateOf("Filmes") }

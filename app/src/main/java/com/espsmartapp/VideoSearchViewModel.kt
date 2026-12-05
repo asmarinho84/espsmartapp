@@ -13,6 +13,10 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import org.json.JSONArray
+import org.json.JSONObject
+import java.net.HttpURLConnection
+import java.net.URL
 import java.text.Normalizer
 import java.util.Locale
 import java.util.UUID
@@ -28,6 +32,7 @@ data class CatalogUiState(
     val selectedTv: DiscoveredTvDevice? = null,
     val isScanningTvs: Boolean = false,
     val isResolvingStream: Boolean = false,
+    val isImportingList: Boolean = false,
     val activeProxyUrl: String? = null,
     val activeTitle: String? = null,
     val statusMessage: String = "Proxy local ativo na porta 8766"
@@ -59,22 +64,176 @@ class VideoSearchViewModel(application: Application) : AndroidViewModel(applicat
         applyFilters()
     }
 
-    fun addCustomCatalogItem(title: String, category: String, url: String) {
+    fun addCustomCatalogItem(title: String, category: String, url: String, providerOverride: StreamerProvider? = null) {
         if (title.isBlank() || url.isBlank()) return
+        val detectedProvider = providerOverride ?: StreamerProvider.fromUrl(url)
         val newItem = VideoCatalogItem(
             id = UUID.randomUUID().toString(),
             title = title.trim(),
-            category = category.ifBlank { "Personalizado" },
+            category = category.ifBlank { "Filmes" },
             streams = listOf(
                 StreamOption(
                     id = UUID.randomUUID().toString(),
-                    label = StreamerProvider.fromUrl(url).displayName,
-                    url = url.trim()
+                    label = detectedProvider.displayName,
+                    url = url.trim(),
+                    provider = detectedProvider
                 )
             )
         )
         setCatalog(listOf(newItem) + _uiState.value.allItems)
-        _uiState.update { it.copy(statusMessage = "Item adicionado: ${newItem.title}") }
+        _uiState.update { it.copy(statusMessage = "Adicionado: ${newItem.title}") }
+    }
+
+    fun importListFromUrl(listUrl: String) {
+        val cleanUrl = listUrl.trim()
+        if (cleanUrl.isBlank()) return
+
+        _uiState.update { it.copy(isImportingList = true, statusMessage = "Carregando lista...") }
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val conn = (URL(cleanUrl).openConnection() as HttpURLConnection).apply {
+                    connectTimeout = 8000
+                    readTimeout = 10000
+                }
+                val body = conn.inputStream.bufferedReader(Charsets.UTF_8).readText()
+                conn.disconnect()
+
+                val parsed = if (cleanUrl.contains(".m3u", true) || body.trimStart().startsWith("#EXTM3U")) {
+                    parseM3uCatalog(body)
+                } else {
+                    parseJsonCatalog(body)
+                }
+
+                if (parsed.isEmpty()) {
+                    _uiState.update {
+                        it.copy(isImportingList = false, statusMessage = "Nenhum item encontrado na lista.")
+                    }
+                } else {
+                    setCatalog(parsed + _uiState.value.allItems)
+                    _uiState.update {
+                        it.copy(
+                            isImportingList = false,
+                            statusMessage = "${parsed.size} itens importados na lista."
+                        )
+                    }
+                }
+            } catch (e: Exception) {
+                _uiState.update {
+                    it.copy(
+                        isImportingList = false,
+                        statusMessage = "Erro ao importar lista: ${e.message}"
+                    )
+                }
+            }
+        }
+    }
+
+    private fun parseM3uCatalog(content: String): List<VideoCatalogItem> {
+        val items = mutableListOf<VideoCatalogItem>()
+        var pendingTitle = ""
+        var pendingGroup = "TV ao Vivo"
+
+        for (rawLine in content.lines()) {
+            val line = rawLine.trim()
+            if (line.isEmpty()) continue
+            if (line.startsWith("#EXTINF:")) {
+                pendingGroup = Regex("group-title=\"([^\"]+)\"").find(line)?.groupValues?.get(1)
+                    ?: "TV ao Vivo"
+                pendingTitle = line.substringAfter(",", "Canal sem nome").trim()
+            } else if (!line.startsWith("#")) {
+                val title = pendingTitle.ifBlank { "Item ${items.size + 1}" }
+                items.add(
+                    VideoCatalogItem(
+                        id = UUID.randomUUID().toString(),
+                        title = title,
+                        category = pendingGroup,
+                        isLive = pendingGroup.contains("TV", true) || pendingGroup.contains("Vivo", true),
+                        streams = listOf(
+                            StreamOption(
+                                id = UUID.randomUUID().toString(),
+                                label = StreamerProvider.fromUrl(line).displayName,
+                                url = line
+                            )
+                        )
+                    )
+                )
+                pendingTitle = ""
+                pendingGroup = "TV ao Vivo"
+            }
+        }
+        return items
+    }
+
+    private fun parseJsonCatalog(content: String): List<VideoCatalogItem> {
+        val array = when {
+            content.trimStart().startsWith("[") -> JSONArray(content)
+            else -> {
+                val root = JSONObject(content)
+                root.optJSONArray("items") ?: root.optJSONArray("posts") ?: JSONArray()
+            }
+        }
+
+        val result = mutableListOf<VideoCatalogItem>()
+        for (i in 0 until array.length()) {
+            val obj = array.optJSONObject(i) ?: continue
+            val title = obj.optString("title").ifBlank { obj.optString("name") }
+            if (title.isBlank()) continue
+            val category = obj.optString("category").ifBlank { "Filmes" }
+            val streamsArray = obj.optJSONArray("streams") ?: JSONArray()
+            val streams = mutableListOf<StreamOption>()
+
+            for (j in 0 until streamsArray.length()) {
+                val sObj = streamsArray.optJSONObject(j)
+                if (sObj != null) {
+                    val sUrl = sObj.optString("url")
+                    if (sUrl.isNotBlank()) {
+                        streams.add(
+                            StreamOption(
+                                id = sObj.optString("id", UUID.randomUUID().toString()),
+                                label = sObj.optString("label", StreamerProvider.fromUrl(sUrl).displayName),
+                                url = sUrl
+                            )
+                        )
+                    }
+                } else {
+                    val sUrl = streamsArray.optString(j)
+                    if (sUrl.isNotBlank()) {
+                        streams.add(
+                            StreamOption(
+                                id = UUID.randomUUID().toString(),
+                                label = StreamerProvider.fromUrl(sUrl).displayName,
+                                url = sUrl
+                            )
+                        )
+                    }
+                }
+            }
+
+            val directUrl = obj.optString("url")
+            if (streams.isEmpty() && directUrl.isNotBlank()) {
+                streams.add(
+                    StreamOption(
+                        id = UUID.randomUUID().toString(),
+                        label = StreamerProvider.fromUrl(directUrl).displayName,
+                        url = directUrl
+                    )
+                )
+            }
+
+            if (streams.isNotEmpty()) {
+                result.add(
+                    VideoCatalogItem(
+                        id = obj.optString("id", UUID.randomUUID().toString()),
+                        title = title,
+                        originalTitle = obj.optString("originalTitle"),
+                        category = category,
+                        year = obj.optInt("year").takeIf { it > 0 },
+                        streams = streams
+                    )
+                )
+            }
+        }
+        return result
     }
 
     fun onSearchQueryChanged(query: String) {
@@ -230,6 +389,7 @@ class VideoSearchViewModel(application: Application) : AndroidViewModel(applicat
             val matchesQuery = normalizedQuery.isBlank() ||
                 normalize(item.title).contains(normalizedQuery) ||
                 normalize(item.originalTitle).contains(normalizedQuery) ||
+                normalize(item.category).contains(normalizedQuery) ||
                 item.genres.any { normalize(it).contains(normalizedQuery) }
 
             val allStreams = item.streams + item.episodes.flatMap { it.streams }
