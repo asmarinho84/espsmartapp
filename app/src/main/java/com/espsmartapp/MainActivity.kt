@@ -48,7 +48,7 @@ fun EspSmartScreen(vm: VideoSearchViewModel = viewModel()) {
     var showTvDialog by remember { mutableStateOf(false) }
     var showAddLinkDialog by remember { mutableStateOf(false) }
     var showImportListDialog by remember { mutableStateOf(false) }
-    var selectedItemForStreams by remember { mutableStateOf<VideoCatalogItem?>(null) }
+    var selectedItemForOptions by remember { mutableStateOf<VideoCatalogItem?>(null) }
 
     val voiceLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult()
@@ -74,7 +74,8 @@ fun EspSmartScreen(vm: VideoSearchViewModel = viewModel()) {
                     Column {
                         Text("EspSmartApp", fontWeight = FontWeight.Bold)
                         Text(
-                            text = state.selectedTv?.friendlyName ?: "Nenhuma TV conectada",
+                            text = state.selectedTv?.let { "${it.friendlyName} (${it.ipAddress})" }
+                                ?: "Nenhum Chromecast/TV conectado",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.primary
                         )
@@ -101,7 +102,7 @@ fun EspSmartScreen(vm: VideoSearchViewModel = viewModel()) {
                                 }
                             }
                         ) {
-                            Icon(Icons.Default.Tv, contentDescription = "Selecionar TV")
+                            Icon(Icons.Default.Cast, contentDescription = "Chromecast / TV")
                         }
                     }
                 }
@@ -119,7 +120,7 @@ fun EspSmartScreen(vm: VideoSearchViewModel = viewModel()) {
                 onValueChange = vm::onSearchQueryChanged,
                 modifier = Modifier.fillMaxWidth(),
                 singleLine = true,
-                placeholder = { Text("Buscar filme, série, canal ou gênero...") },
+                placeholder = { Text("Digite o nome do filme, série ou canal...") },
                 leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
                 trailingIcon = {
                     Row {
@@ -213,7 +214,7 @@ fun EspSmartScreen(vm: VideoSearchViewModel = viewModel()) {
                                     }
                                 }
                             }) {
-                                Text("Abrir / Copiar")
+                                Text("Play / Player")
                             }
                         }
                     }
@@ -239,39 +240,38 @@ fun EspSmartScreen(vm: VideoSearchViewModel = viewModel()) {
                     contentPadding = PaddingValues(bottom = 16.dp)
                 ) {
                     items(state.filteredItems, key = { it.id }) { item ->
+                        val totalOptions = item.streams.size + item.episodes.sumOf { it.streams.size }
                         Card(
-                            onClick = { selectedItemForStreams = item },
+                            onClick = { selectedItemForOptions = item },
                             modifier = Modifier.fillMaxWidth()
                         ) {
-                            Column(modifier = Modifier.padding(12.dp)) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(12.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
                                     Text(
                                         text = item.title,
                                         style = MaterialTheme.typography.titleMedium,
-                                        fontWeight = FontWeight.SemiBold,
-                                        modifier = Modifier.weight(1f)
+                                        fontWeight = FontWeight.SemiBold
                                     )
-                                    AssistChip(
-                                        onClick = { selectedItemForStreams = item },
-                                        label = { Text(item.category) }
-                                    )
-                                }
-
-                                val providers = (item.streams + item.episodes.flatMap { it.streams })
-                                    .map { it.provider.displayName }
-                                    .distinct()
-                                    .joinToString(" • ")
-
-                                if (providers.isNotEmpty()) {
+                                    val providers = (item.streams + item.episodes.flatMap { it.streams })
+                                        .map { it.provider.displayName }
+                                        .distinct()
+                                        .joinToString(" • ")
                                     Text(
-                                        text = "Fontes: $providers",
+                                        text = "${item.category} • $totalOptions opção(ões)${if (providers.isNotEmpty()) " • $providers" else ""}",
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.primary
                                     )
+                                }
+                                FilledTonalButton(onClick = { selectedItemForOptions = item }) {
+                                    Icon(Icons.Default.PlayArrow, contentDescription = null)
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("Opções")
                                 }
                             }
                         }
@@ -281,44 +281,82 @@ fun EspSmartScreen(vm: VideoSearchViewModel = viewModel()) {
         }
     }
 
-    selectedItemForStreams?.let { item ->
+    selectedItemForOptions?.let { item ->
         AlertDialog(
-            onDismissRequest = { selectedItemForStreams = null },
-            title = { Text(item.title) },
+            onDismissRequest = { selectedItemForOptions = null },
+            title = { Text("${item.title} — Opções") },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    item.streams.forEach { option ->
-                        Button(
-                            onClick = {
-                                selectedItemForStreams = null
-                                vm.castStreamOption(item.title, option)
-                            },
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Text("${option.label} (${option.provider.displayName})")
+                LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    items(item.streams) { option ->
+                        Card(modifier = Modifier.fillMaxWidth()) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(10.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(option.label, fontWeight = FontWeight.SemiBold)
+                                    Text(
+                                        text = option.provider.displayName,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.primary
+                                    )
+                                }
+                                Button(onClick = {
+                                    selectedItemForOptions = null
+                                    vm.castStreamOption(item.title, option)
+                                }) {
+                                    Icon(Icons.Default.PlayArrow, contentDescription = null)
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("Play")
+                                }
+                            }
                         }
                     }
+
                     item.episodes.forEach { ep ->
-                        Text(
-                            text = "T${ep.season}:E${ep.number} - ${ep.title}",
-                            fontWeight = FontWeight.Bold
-                        )
-                        ep.streams.forEach { option ->
-                            OutlinedButton(
-                                onClick = {
-                                    selectedItemForStreams = null
-                                    vm.castStreamOption("${item.title} - ${ep.title}", option)
-                                },
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                Text("${option.label} (${option.provider.displayName})")
+                        item(key = ep.id) {
+                            Text(
+                                text = "T${ep.season}:E${ep.number} - ${ep.title}",
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.padding(top = 4.dp)
+                            )
+                        }
+                        items(ep.streams, key = { it.id }) { option ->
+                            Card(modifier = Modifier.fillMaxWidth()) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(10.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(option.label, fontWeight = FontWeight.SemiBold)
+                                        Text(
+                                            text = option.provider.displayName,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.primary
+                                        )
+                                    }
+                                    Button(onClick = {
+                                        selectedItemForOptions = null
+                                        vm.castStreamOption("${item.title} - ${ep.title}", option)
+                                    }) {
+                                        Icon(Icons.Default.PlayArrow, contentDescription = null)
+                                        Spacer(Modifier.width(4.dp))
+                                        Text("Play")
+                                    }
+                                }
                             }
                         }
                     }
                 }
             },
             confirmButton = {
-                TextButton(onClick = { selectedItemForStreams = null }) {
+                TextButton(onClick = { selectedItemForOptions = null }) {
                     Text("Fechar")
                 }
             }
@@ -326,16 +364,17 @@ fun EspSmartScreen(vm: VideoSearchViewModel = viewModel()) {
     }
 
     if (showTvDialog) {
+        var manualIp by remember { mutableStateOf(state.selectedTv?.ipAddress ?: "") }
         AlertDialog(
             onDismissRequest = { showTvDialog = false },
-            title = { Text("Smart TVs na Rede Wi-Fi") },
+            title = { Text("Chromecast e Smart TVs na Rede") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     if (state.isScanningTvs) {
                         CircularProgressIndicator()
-                        Text("Buscando dispositivos DLNA / Smart TV...")
+                        Text("Buscando Chromecast (mDNS) e TVs DLNA...")
                     } else if (state.discoveredTvs.isEmpty()) {
-                        Text("Nenhuma TV encontrada. Verifique se o telemóvel e a TV estão no mesmo Wi-Fi.")
+                        Text("Nenhum dispositivo encontrado automaticamente. Informe o IP do Chromecast/TV se souber:")
                     } else {
                         state.discoveredTvs.forEach { tv ->
                             OutlinedButton(
@@ -345,9 +384,36 @@ fun EspSmartScreen(vm: VideoSearchViewModel = viewModel()) {
                                 },
                                 modifier = Modifier.fillMaxWidth()
                             ) {
-                                Text("${tv.friendlyName} (${tv.ipAddress})")
+                                Text("${tv.friendlyName} • ${tv.protocol.name} (${tv.ipAddress})")
                             }
                         }
+                    }
+                    OutlinedTextField(
+                        value = manualIp,
+                        onValueChange = { manualIp = it },
+                        label = { Text("IP manual do Chromecast / TV") },
+                        singleLine = true
+                    )
+                    Button(
+                        onClick = {
+                            val cleanIp = manualIp.trim()
+                            if (cleanIp.isNotEmpty()) {
+                                vm.selectTv(
+                                    DiscoveredTvDevice(
+                                        id = "manual://$cleanIp",
+                                        friendlyName = "Chromecast / TV ($cleanIp)",
+                                        manufacturer = "Manual",
+                                        ipAddress = cleanIp,
+                                        port = 8009,
+                                        protocol = CastProtocol.CHROMECAST
+                                    )
+                                )
+                                showTvDialog = false
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("Conectar pelo IP")
                     }
                 }
             },

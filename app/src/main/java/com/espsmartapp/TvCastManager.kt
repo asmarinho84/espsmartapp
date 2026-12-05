@@ -1,6 +1,8 @@
 package com.espsmartapp
 
 import android.content.Context
+import android.net.nsd.NsdManager
+import android.net.nsd.NsdServiceInfo
 import android.net.wifi.WifiManager
 import org.xmlpull.v1.XmlPullParser
 import org.xmlpull.v1.XmlPullParserFactory
@@ -12,18 +14,109 @@ import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.URI
 import java.net.URL
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+
+enum class CastProtocol {
+    CHROMECAST,
+    DLNA
+}
 
 data class DiscoveredTvDevice(
     val id: String,
     val friendlyName: String,
     val manufacturer: String,
     val ipAddress: String,
-    val avTransportControlUrl: String
+    val port: Int = 8009,
+    val protocol: CastProtocol = CastProtocol.DLNA,
+    val avTransportControlUrl: String = ""
 )
 
 class TvCastManager(private val context: Context) {
 
-    fun discoverSmartTvs(timeoutMs: Int = 3500): List<DiscoveredTvDevice> {
+    fun discoverSmartTvs(timeoutMs: Int = 4000): List<DiscoveredTvDevice> {
+        val devices = mutableListOf<DiscoveredTvDevice>()
+        devices.addAll(discoverChromecastsViaMdns(timeoutMs))
+        devices.addAll(discoverDlnaDevices(timeoutMs))
+        return devices.distinctBy { "${it.protocol}:${it.ipAddress}:${it.friendlyName}" }
+    }
+
+    private fun discoverChromecastsViaMdns(timeoutMs: Int): List<DiscoveredTvDevice> {
+        val found = mutableListOf<DiscoveredTvDevice>()
+        val nsdManager = context.applicationContext.getSystemService(Context.NSD_SERVICE) as? NsdManager
+            ?: return found
+
+        val latch = CountDownLatch(1)
+        val resolveLock = Object()
+
+        val discoveryListener = object : NsdManager.DiscoveryListener {
+            override fun onDiscoveryStarted(regType: String) {}
+
+            override fun onServiceFound(serviceInfo: NsdServiceInfo) {
+                nsdManager.resolveService(serviceInfo, object : NsdManager.ResolveListener {
+                    override fun onResolveFailed(info: NsdServiceInfo, errorCode: Int) {}
+
+                    override fun onServiceResolved(resolved: NsdServiceInfo) {
+                        val host = resolved.host?.hostAddress ?: return
+                        val port = if (resolved.port > 0) resolved.port else 8009
+                        val rawName = resolved.serviceName.orEmpty()
+                        val friendlyName = queryChromecastFriendlyName(host)
+                            ?: rawName.replace(Regex("-([0-9a-fA-F]{8,})$"), "").ifBlank { "Chromecast ($host)" }
+
+                        synchronized(resolveLock) {
+                            found.add(
+                                DiscoveredTvDevice(
+                                    id = "cast://$host:$port/$friendlyName",
+                                    friendlyName = friendlyName,
+                                    manufacturer = "Google Cast",
+                                    ipAddress = host,
+                                    port = port,
+                                    protocol = CastProtocol.CHROMECAST
+                                )
+                            )
+                        }
+                    }
+                })
+            }
+
+            override fun onServiceLost(serviceInfo: NsdServiceInfo) {}
+            override fun onDiscoveryStopped(serviceType: String) {
+                latch.countDown()
+            }
+            override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) {
+                latch.countDown()
+            }
+            override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) {
+                latch.countDown()
+            }
+        }
+
+        try {
+            nsdManager.discoverServices("_googlecast._tcp.", NsdManager.PROTOCOL_DNS_SD, discoveryListener)
+            latch.await(timeoutMs.toLong(), TimeUnit.MILLISECONDS)
+        } catch (_: Exception) {
+        } finally {
+            runCatching { nsdManager.stopServiceDiscovery(discoveryListener) }
+        }
+
+        return found
+    }
+
+    private fun queryChromecastFriendlyName(hostIp: String): String? {
+        return try {
+            val conn = (URL("http://$hostIp:8008/setup/eureka_info?options=detail").openConnection() as HttpURLConnection).apply {
+                connectTimeout = 1500
+                readTimeout = 1500
+            }
+            val body = conn.inputStream.bufferedReader(Charsets.UTF_8).readText()
+            conn.disconnect()
+            Regex("\"name\"\\s*:\\s*\"([^\"]+)\"").find(body)?.groupValues?.get(1)?.takeIf { it.isNotBlank() }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun discoverDlnaDevices(timeoutMs: Int): List<DiscoveredTvDevice> {
         val wifiManager = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
         val multicastLock = wifiManager?.createMulticastLock("espsmartapp_ssdp")?.apply {
             setReferenceCounted(true)
@@ -42,7 +135,8 @@ class TvCastManager(private val context: Context) {
 
             val searchTargets = listOf(
                 "urn:schemas-upnp-org:service:AVTransport:1",
-                "urn:schemas-upnp-org:device:MediaRenderer:1"
+                "urn:schemas-upnp-org:device:MediaRenderer:1",
+                "urn:dial-multiscreen-org:service:dial:1"
             )
 
             val multicastAddr = InetAddress.getByName("239.255.255.250")
@@ -88,7 +182,7 @@ class TvCastManager(private val context: Context) {
             }
         }
 
-        return devices.distinctBy { it.avTransportControlUrl }
+        return devices.distinctBy { it.avTransportControlUrl.ifBlank { it.ipAddress } }
     }
 
     private fun parseDeviceDescription(locationUrl: String): DiscoveredTvDevice? {
@@ -134,17 +228,22 @@ class TvCastManager(private val context: Context) {
                 eventType = parser.next()
             }
 
-            if (controlUrl.isBlank()) return null
-
             val baseUri = URI(locationUrl)
-            val resolvedControl = baseUri.resolve(controlUrl).toString()
             val hostIp = baseUri.host ?: locationUrl
+            val isCast = friendlyName.contains("chromecast", true) ||
+                friendlyName.contains("google cast", true) ||
+                manufacturer.contains("google", true)
 
+            if (!isCast && controlUrl.isBlank()) return null
+
+            val resolvedControl = if (controlUrl.isNotBlank()) baseUri.resolve(controlUrl).toString() else ""
             DiscoveredTvDevice(
-                id = resolvedControl,
-                friendlyName = friendlyName.ifBlank { "Smart TV ($hostIp)" },
-                manufacturer = manufacturer.ifBlank { "DLNA / UPnP" },
+                id = if (isCast) "cast://$hostIp:8009/$friendlyName" else resolvedControl,
+                friendlyName = friendlyName.ifBlank { "Dispositivo ($hostIp)" },
+                manufacturer = manufacturer.ifBlank { if (isCast) "Chromecast" else "DLNA / UPnP" },
                 ipAddress = hostIp,
+                port = if (isCast) 8009 else baseUri.port.takeIf { it > 0 } ?: 80,
+                protocol = if (isCast) CastProtocol.CHROMECAST else CastProtocol.DLNA,
                 avTransportControlUrl = resolvedControl
             )
         } catch (_: Exception) {
@@ -157,6 +256,49 @@ class TvCastManager(private val context: Context) {
         proxyStreamUrl: String,
         title: String,
         mimeType: String = "video/mp4"
+    ): Result<Unit> {
+        return if (device.protocol == CastProtocol.CHROMECAST) {
+            castToChromecastDial(device, proxyStreamUrl, title)
+        } else {
+            castToDlna(device, proxyStreamUrl, title, mimeType)
+        }
+    }
+
+    private fun castToChromecastDial(
+        device: DiscoveredTvDevice,
+        proxyStreamUrl: String,
+        title: String
+    ): Result<Unit> {
+        return try {
+            // Aciona receptor web/DIAL na porta 8008 do Chromecast/Google TV caso esteja em standby
+            val dialAppUrl = "http://${device.ipAddress}:8008/apps/ChromeCast"
+            val conn = (URL(dialAppUrl).openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                doOutput = true
+                connectTimeout = 4000
+                readTimeout = 4000
+                setRequestProperty("Content-Type", "text/plain; charset=utf-8")
+            }
+            val payload = "v=2&url=${java.net.URLEncoder.encode(proxyStreamUrl, "UTF-8")}&title=${java.net.URLEncoder.encode(title, "UTF-8")}"
+                .toByteArray(Charsets.UTF_8)
+            conn.outputStream.use { it.write(payload) }
+            val code = conn.responseCode
+            conn.disconnect()
+            if (code in 200..299 || code == 201) {
+                Result.success(Unit)
+            } else {
+                Result.failure(IllegalStateException("Chromecast respondeu HTTP $code"))
+            }
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    private fun castToDlna(
+        device: DiscoveredTvDevice,
+        proxyStreamUrl: String,
+        title: String,
+        mimeType: String
     ): Result<Unit> {
         return try {
             val escapedUrl = escapeXml(proxyStreamUrl)
@@ -184,8 +326,10 @@ class TvCastManager(private val context: Context) {
         }
     }
 
-    fun play(device: DiscoveredTvDevice): Result<Unit> = runCatching {
-        val soap = """<?xml version="1.0" encoding="utf-8"?>
+    fun play(device: DiscoveredTvDevice): Result<Unit> {
+        if (device.protocol == CastProtocol.CHROMECAST) return Result.success(Unit)
+        return runCatching {
+            val soap = """<?xml version="1.0" encoding="utf-8"?>
 <s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">
   <s:Body>
     <u:Play xmlns:u="urn:schemas-upnp-org:service:AVTransport:1">
@@ -194,11 +338,14 @@ class TvCastManager(private val context: Context) {
     </u:Play>
   </s:Body>
 </s:Envelope>"""
-        sendSoapAction(device.avTransportControlUrl, "Play", soap)
+            sendSoapAction(device.avTransportControlUrl, "Play", soap)
+        }
     }
 
-    fun pause(device: DiscoveredTvDevice): Result<Unit> = runCatching {
-        val soap = """<?xml version="1.0" encoding="utf-8"?>
+    fun pause(device: DiscoveredTvDevice): Result<Unit> {
+        if (device.protocol == CastProtocol.CHROMECAST) return Result.success(Unit)
+        return runCatching {
+            val soap = """<?xml version="1.0" encoding="utf-8"?>
 <s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">
   <s:Body>
     <u:Pause xmlns:u="urn:schemas-upnp-org:service:AVTransport:1">
@@ -206,11 +353,14 @@ class TvCastManager(private val context: Context) {
     </u:Pause>
   </s:Body>
 </s:Envelope>"""
-        sendSoapAction(device.avTransportControlUrl, "Pause", soap)
+            sendSoapAction(device.avTransportControlUrl, "Pause", soap)
+        }
     }
 
-    fun stop(device: DiscoveredTvDevice): Result<Unit> = runCatching {
-        val soap = """<?xml version="1.0" encoding="utf-8"?>
+    fun stop(device: DiscoveredTvDevice): Result<Unit> {
+        if (device.protocol == CastProtocol.CHROMECAST) return Result.success(Unit)
+        return runCatching {
+            val soap = """<?xml version="1.0" encoding="utf-8"?>
 <s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">
   <s:Body>
     <u:Stop xmlns:u="urn:schemas-upnp-org:service:AVTransport:1">
@@ -218,7 +368,8 @@ class TvCastManager(private val context: Context) {
     </u:Stop>
   </s:Body>
 </s:Envelope>"""
-        sendSoapAction(device.avTransportControlUrl, "Stop", soap)
+            sendSoapAction(device.avTransportControlUrl, "Stop", soap)
+        }
     }
 
     private fun sendSoapAction(controlUrl: String, action: String, bodyXml: String) {
