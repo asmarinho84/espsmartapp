@@ -50,7 +50,7 @@ class VideoSearchViewModel(application: Application) : AndroidViewModel(applicat
 
     init {
         proxyServer.start()
-        setCatalog(SampleCatalogData.defaultItems())
+        setCatalog(loadAssetsCatalog())
         scanTvs()
     }
 
@@ -396,6 +396,20 @@ class VideoSearchViewModel(application: Application) : AndroidViewModel(applicat
                     statusMessage = "Transmissão encerrada"
                 )
             }
+        }
+    }
+
+    
+    private fun loadAssetsCatalog(): List<VideoCatalogItem> {
+        return try {
+            val jsonStr = getApplication<Application>().assets
+                .open("catalogo_filmes.json")
+                .bufferedReader(Charsets.UTF_8)
+                .use { it.readText() }
+            val parsed = parseJsonCatalog(jsonStr)
+            if (parsed.isNotEmpty()) parsed else SampleCatalogData.defaultItems()
+        } catch (_: Exception) {
+            SampleCatalogData.defaultItems()
         }
     }
 

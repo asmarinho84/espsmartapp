@@ -1,0 +1,52 @@
+{
+  "items": [
+    {
+      "id": "mov-1",
+      "title": "Big Buck Bunny",
+      "originalTitle": "Big Buck Bunny",
+      "category": "Filmes",
+      "year": 2008,
+      "url": "https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/BigBuckBunny.mp4"
+    },
+    {
+      "id": "mov-2",
+      "title": "Tears of Steel",
+      "originalTitle": "Tears of Steel",
+      "category": "Filmes",
+      "year": 2012,
+      "url": "https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/TearsOfSteel.mp4"
+    },
+    {
+      "id": "mov-3",
+      "title": "Elephants Dream",
+      "originalTitle": "Elephants Dream",
+      "category": "Filmes",
+      "year": 2006,
+      "url": "https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/ElephantsDream.mp4"
+    },
+    {
+      "id": "mov-4",
+      "title": "For Bigger Blazes",
+      "originalTitle": "For Bigger Blazes",
+      "category": "Filmes",
+      "year": 2016,
+      "url": "https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/ForBiggerBlazes.mp4"
+    },
+    {
+      "id": "ser-1",
+      "title": "Sintel Episodio 01",
+      "originalTitle": "Sintel",
+      "category": "Séries",
+      "year": 2010,
+      "url": "https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/Sintel.mp4"
+    },
+    {
+      "id": "tv-1",
+      "title": "Akamai Live HLS Teste",
+      "originalTitle": "Akamai Live HLS",
+      "category": "TV ao Vivo",
+      "year": 2026,
+      "url": "https://cph-p2p-msl.akamaized.net/hls/live/2000341/test/master.m3u8"
+    }
+  ]
+}
