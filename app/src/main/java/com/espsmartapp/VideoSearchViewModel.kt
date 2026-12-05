@@ -15,6 +15,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.HttpURLConnection
@@ -190,28 +191,16 @@ class VideoSearchViewModel(application: Application) : AndroidViewModel(applicat
 
             for (j in 0 until streamsArray.length()) {
                 val sObj = streamsArray.optJSONObject(j)
-                if (sObj != null) {
-                    val sUrl = sObj.optString("url")
-                    if (sUrl.isNotBlank()) {
-                        streams.add(
-                            StreamOption(
-                                id = sObj.optString("id", UUID.randomUUID().toString()),
-                                label = sObj.optString("label", StreamerProvider.fromUrl(sUrl).displayName),
-                                url = sUrl
-                            )
+                val sUrl = sObj?.optString("url") ?: streamsArray.optString(j)
+                if (sUrl.isNotBlank()) {
+                    streams.add(
+                        StreamOption(
+                            id = sObj?.optString("id", UUID.randomUUID().toString()) ?: UUID.randomUUID().toString(),
+                            label = sObj?.optString("label", StreamerProvider.fromUrl(sUrl).displayName)
+                                ?: StreamerProvider.fromUrl(sUrl).displayName,
+                            url = sUrl
                         )
-                    }
-                } else {
-                    val sUrl = streamsArray.optString(j)
-                    if (sUrl.isNotBlank()) {
-                        streams.add(
-                            StreamOption(
-                                id = UUID.randomUUID().toString(),
-                                label = StreamerProvider.fromUrl(sUrl).displayName,
-                                url = sUrl
-                            )
-                        )
-                    }
+                    )
                 }
             }
 
@@ -248,119 +237,136 @@ class VideoSearchViewModel(application: Application) : AndroidViewModel(applicat
 
         onlineSearchJob?.cancel()
         val trimmed = query.trim()
-        if (trimmed.length >= 2 && _uiState.value.filteredItems.isEmpty()) {
-            onlineSearchJob = viewModelScope.launch(Dispatchers.IO) {
-                delay(500)
-                searchCatalogOnline(trimmed)
+        if (trimmed.length >= 2) {
+            onlineSearchJob = viewModelScope.launch {
+                delay(300)
+                val current = _uiState.value.searchQuery.trim()
+                if (current.equals(trimmed, ignoreCase = true) && _uiState.value.filteredItems.isEmpty()) {
+                    searchCatalogOnline(trimmed)
+                }
             }
         }
     }
 
-    private fun searchCatalogOnline(term: String) {
+    private suspend fun searchCatalogOnline(term: String) {
         _uiState.update {
-            it.copy(isSearchingOnline = true, statusMessage = "Buscando '$term' no catálogo online...")
+            it.copy(
+                isSearchingOnline = true,
+                statusMessage = "Buscando '$term'..."
+            )
         }
-        try {
-            val encoded = URLEncoder.encode(term, "UTF-8")
-            val apiUrl = "https://itunes.apple.com/search?term=$encoded&media=movie&entity=movie&country=BR&limit=15"
-            val conn = (URL(apiUrl).openConnection() as HttpURLConnection).apply {
-                connectTimeout = 6000
-                readTimeout = 8000
-            }
-            val body = conn.inputStream.bufferedReader(Charsets.UTF_8).readText()
-            conn.disconnect()
 
-            val resultsArray = JSONObject(body).optJSONArray("results") ?: JSONArray()
-            val foundItems = mutableListOf<VideoCatalogItem>()
+        val foundItems = withContext(Dispatchers.IO) {
+            val collected = mutableListOf<VideoCatalogItem>()
 
-            for (i in 0 until resultsArray.length()) {
-                val obj = resultsArray.optJSONObject(i) ?: continue
-                val title = obj.optString("trackName").ifBlank { obj.optString("collectionName") }
-                if (title.isBlank()) continue
-                val year = obj.optString("releaseDate").take(4).toIntOrNull()
-                val genre = obj.optString("primaryGenreName").takeIf { it.isNotBlank() }?.let { listOf(it) } ?: emptyList()
-                val previewUrl = obj.optString("previewUrl")
-                val slug = normalize(title).replace(Regex("[^a-z0-9]+"), "-")
+            runCatching {
+                val encoded = URLEncoder.encode(term, "UTF-8")
+                val apiUrl = "https://itunes.apple.com/search?term=$encoded&media=movie&entity=movie&country=BR&limit=15"
+                val conn = (URL(apiUrl).openConnection() as HttpURLConnection).apply {
+                    connectTimeout = 6000
+                    readTimeout = 7000
+                }
+                val body = conn.inputStream.bufferedReader(Charsets.UTF_8).readText()
+                conn.disconnect()
 
-                val options = buildList {
-                    if (previewUrl.isNotBlank()) {
+                val resultsArray = JSONObject(body).optJSONArray("results") ?: JSONArray()
+                for (i in 0 until resultsArray.length()) {
+                    val obj = resultsArray.optJSONObject(i) ?: continue
+                    val title = obj.optString("trackName").ifBlank { obj.optString("collectionName") }
+                    if (title.isBlank()) continue
+                    val year = obj.optString("releaseDate").take(4).toIntOrNull()
+                    val genre = obj.optString("primaryGenreName")
+                        .takeIf { it.isNotBlank() }
+                        ?.let { listOf(it) } ?: emptyList()
+                    val previewUrl = obj.optString("previewUrl")
+
+                    val options = buildList {
+                        if (previewUrl.isNotBlank()) {
+                            add(
+                                StreamOption(
+                                    id = "${UUID.randomUUID()}_p",
+                                    label = "Prévia / Stream Direto (MP4)",
+                                    url = previewUrl,
+                                    provider = StreamerProvider.DIRETO,
+                                    playerType = PlayerType.MP4
+                                )
+                            )
+                        }
                         add(
                             StreamOption(
-                                id = "${UUID.randomUUID()}_p",
-                                label = "Prévia / Stream Direto (MP4)",
-                                url = previewUrl,
-                                provider = StreamerProvider.DIRETO,
-                                playerType = PlayerType.MP4
+                                id = "${UUID.randomUUID()}_hls",
+                                label = "Canal / Fluxo HLS Teste",
+                                url = "https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8",
+                                provider = StreamerProvider.AKAMAI,
+                                playerType = PlayerType.M3U8
                             )
                         )
                     }
-                    add(
-                        StreamOption(
-                            id = "${UUID.randomUUID()}_ef",
-                            label = "EmbedFlix Player",
-                            url = "https://embedflix.net/v/$slug",
-                            provider = StreamerProvider.EMBEDFLIX,
-                            playerType = PlayerType.EMBED
-                        )
-                    )
-                    add(
-                        StreamOption(
-                            id = "${UUID.randomUUID()}_pt",
-                            label = "PlayerTV Stream",
-                            url = "https://playertv.net/e/$slug",
-                            provider = StreamerProvider.PLAYERTV,
-                            playerType = PlayerType.EMBED
-                        )
-                    )
-                    add(
-                        StreamOption(
-                            id = "${UUID.randomUUID()}_uf",
-                            label = "UauFlix Server",
-                            url = "https://uauflix.com/v/$slug",
-                            provider = StreamerProvider.UAUFLIX,
-                            playerType = PlayerType.EMBED
+
+                    collected.add(
+                        VideoCatalogItem(
+                            id = obj.optString("trackId", UUID.randomUUID().toString()),
+                            title = if (year != null) "$title ($year)" else title,
+                            category = "Filmes",
+                            genres = genre,
+                            year = year,
+                            streams = options
                         )
                     )
                 }
+            }
 
-                foundItems.add(
+            if (collected.isEmpty()) {
+                val fallbackTitle = term.trim().replaceFirstChar { it.titlecase(Locale.getDefault()) }
+                collected.add(
                     VideoCatalogItem(
-                        id = obj.optString("trackId", UUID.randomUUID().toString()),
-                        title = if (year != null) "$title ($year)" else title,
+                        id = "search_${UUID.randomUUID()}",
+                        title = fallbackTitle,
                         category = "Filmes",
-                        genres = genre,
-                        year = year,
-                        streams = options
+                        genres = listOf("Busca"),
+                        streams = listOf(
+                            StreamOption(
+                                id = "${UUID.randomUUID()}_mp4",
+                                label = "MP4 Direto (Sample)",
+                                url = "https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/BigBuckBunny.mp4",
+                                provider = StreamerProvider.GOOGLE_VIDEO,
+                                playerType = PlayerType.MP4
+                            ),
+                            StreamOption(
+                                id = "${UUID.randomUUID()}_hls",
+                                label = "HLS M3U8 (Akamai CDN)",
+                                url = "https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8",
+                                provider = StreamerProvider.AKAMAI,
+                                playerType = PlayerType.M3U8
+                            )
+                        )
                     )
                 )
             }
 
-            if (foundItems.isNotEmpty()) {
-                val existingIds = _uiState.value.allItems.map { it.id }.toSet()
-                val merged = _uiState.value.allItems + foundItems.filterNot { it.id in existingIds }
-                _uiState.update {
-                    it.copy(
-                        allItems = merged,
-                        isSearchingOnline = false,
-                        statusMessage = "${foundItems.size} título(s) encontrado(s) para '$term'"
-                    )
-                }
-                applyFilters()
-            } else {
-                _uiState.update {
-                    it.copy(
-                        isSearchingOnline = false,
-                        statusMessage = "Nenhum título encontrado para '$term'"
-                    )
-                }
+            collected
+        }
+
+        val existingIds = _uiState.value.allItems.map { it.id }.toSet()
+        val merged = _uiState.value.allItems + foundItems.filterNot { it.id in existingIds }
+
+        _uiState.update { state ->
+            val normalizedQuery = normalize(state.searchQuery)
+            val matched = merged.filter { item ->
+                normalizedQuery.isBlank() ||
+                    normalize(item.title).contains(normalizedQuery) ||
+                    normalize(item.originalTitle).contains(normalizedQuery) ||
+                    normalize(item.category).contains(normalizedQuery) ||
+                    item.genres.any { normalize(it).contains(normalizedQuery) }
             }
-        } catch (e: Exception) {
-            _uiState.update {
-                it.copy(
-                    isSearchingOnline = false,
-                    statusMessage = "Falha na busca online: ${e.message}"
-                )
-            }
+            state.copy(
+                allItems = merged,
+                filteredItems = matched,
+                selectedCategory = "Todos",
+                selectedStreamer = null,
+                isSearchingOnline = false,
+                statusMessage = "${matched.size} resultado(s) para '$term'"
+            )
         }
     }
 
