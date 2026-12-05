@@ -8,19 +8,15 @@ import android.speech.RecognizerIntent
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
-import java.net.URLEncoder
 import java.text.Normalizer
 import java.util.Locale
 import java.util.UUID
@@ -52,28 +48,10 @@ class VideoSearchViewModel(application: Application) : AndroidViewModel(applicat
     private val _uiState = MutableStateFlow(CatalogUiState())
     val uiState: StateFlow<CatalogUiState> = _uiState.asStateFlow()
 
-    private var onlineSearchJob: Job? = null
-
-    private val smartPlayApiBase = "https://smpro.sbs/api/"
-    private val smartPlayConfigHosts = listOf(
-        "https://config.smartplayoficial.link/",
-        "https://imagur.top/",
-        "https://photogen.icu/",
-        "https://randomshot.cfd/",
-        "https://freehousepicture.top/",
-        "https://freeimagehouse.sbs/",
-        "https://imgtunnel.icu/",
-        "https://picworker.sbs/",
-        "https://rivoxellg.click/",
-        "https://drovelylb.top/",
-        "https://snapcache.help/"
-    )
-
     init {
         proxyServer.start()
         setCatalog(SampleCatalogData.defaultItems())
         scanTvs()
-        fetchSmartPlayInitialCatalog()
     }
 
     fun setCatalog(items: List<VideoCatalogItem>) {
@@ -87,7 +65,12 @@ class VideoSearchViewModel(application: Application) : AndroidViewModel(applicat
         applyFilters()
     }
 
-    fun addCustomCatalogItem(title: String, category: String, url: String, providerOverride: StreamerProvider? = null) {
+    fun addCustomCatalogItem(
+        title: String,
+        category: String,
+        url: String,
+        providerOverride: StreamerProvider? = null
+    ) {
         if (title.isBlank() || url.isBlank()) return
         val detectedProvider = providerOverride ?: StreamerProvider.fromUrl(url)
         val newItem = VideoCatalogItem(
@@ -114,7 +97,14 @@ class VideoSearchViewModel(application: Application) : AndroidViewModel(applicat
         _uiState.update { it.copy(isImportingList = true, statusMessage = "Carregando lista...") }
         viewModelScope.launch(Dispatchers.IO) {
             try {
-                val body = httpGetText(cleanUrl)
+                val conn = (URL(cleanUrl).openConnection() as HttpURLConnection).apply {
+                    connectTimeout = 8000
+                    readTimeout = 10000
+                    setRequestProperty("User-Agent", "Mozilla/5.0 (Android)")
+                }
+                val body = conn.inputStream.bufferedReader(Charsets.UTF_8).readText()
+                conn.disconnect()
+
                 val parsed = if (cleanUrl.contains(".m3u", true) || body.trimStart().startsWith("#EXTM3U")) {
                     parseM3uCatalog(body)
                 } else {
@@ -143,75 +133,6 @@ class VideoSearchViewModel(application: Application) : AndroidViewModel(applicat
                 }
             }
         }
-    }
-
-    private fun fetchSmartPlayInitialCatalog() {
-        viewModelScope.launch(Dispatchers.IO) {
-            val loaded = querySmartPlayEndpoints("")
-            if (loaded.isNotEmpty()) {
-                val existingIds = _uiState.value.allItems.map { it.id }.toSet()
-                val merged = loaded.filterNot { it.id in existingIds } + _uiState.value.allItems
-                setCatalog(merged)
-                _uiState.update {
-                    it.copy(statusMessage = "${loaded.size} itens carregados da fonte SmartPlay")
-                }
-            }
-        }
-    }
-
-    private fun httpGetText(urlStr: String): String {
-        val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
-            connectTimeout = 6000
-            readTimeout = 8000
-            setRequestProperty("User-Agent", "Mozilla/5.0 (Android)")
-        }
-        return try {
-            conn.inputStream.bufferedReader(Charsets.UTF_8).readText()
-        } finally {
-            conn.disconnect()
-        }
-    }
-
-    private fun querySmartPlayEndpoints(query: String): List<VideoCatalogItem> {
-        val encoded = URLEncoder.encode(query.trim(), "UTF-8")
-        val candidateUrls = buildList {
-            if (query.isBlank()) {
-                add("${smartPlayApiBase}posts")
-                add("${smartPlayApiBase}movies")
-                add("${smartPlayApiBase}series")
-                add("${smartPlayApiBase}channels")
-                add("${smartPlayApiBase}list")
-            } else {
-                add("${smartPlayApiBase}search?q=$encoded")
-                add("${smartPlayApiBase}posts?search=$encoded")
-                add("${smartPlayApiBase}movies?search=$encoded")
-                add("${smartPlayApiBase}series?search=$encoded")
-            }
-            for (host in smartPlayConfigHosts) {
-                val base = host.trimEnd('/')
-                if (query.isBlank()) {
-                    add("$base/api/posts")
-                    add("$base/api/list")
-                } else {
-                    add("$base/api/search?q=$encoded")
-                }
-            }
-        }
-
-        val collected = mutableListOf<VideoCatalogItem>()
-        for (endpoint in candidateUrls) {
-            runCatching {
-                val body = httpGetText(endpoint)
-                if (body.isNotBlank()) {
-                    val parsed = parseJsonCatalog(body)
-                    if (parsed.isNotEmpty()) {
-                        collected.addAll(parsed)
-                    }
-                }
-            }
-            if (collected.size >= 25) break
-        }
-        return collected.distinctBy { "${it.title.lowercase()}_${it.category.lowercase()}" }
     }
 
     private fun parseM3uCatalog(content: String): List<VideoCatalogItem> {
@@ -262,9 +183,6 @@ class VideoSearchViewModel(application: Application) : AndroidViewModel(applicat
                     ?: root.optJSONArray("posts")
                     ?: root.optJSONArray("data")
                     ?: root.optJSONArray("results")
-                    ?: root.optJSONArray("movies")
-                    ?: root.optJSONArray("series")
-                    ?: root.optJSONArray("channels")
                     ?: JSONArray()
             }
         }
@@ -272,14 +190,11 @@ class VideoSearchViewModel(application: Application) : AndroidViewModel(applicat
         val result = mutableListOf<VideoCatalogItem>()
         for (i in 0 until array.length()) {
             val obj = array.optJSONObject(i) ?: continue
-            val title = obj.optString("title")
-                .ifBlank { obj.optString("name") }
-                .ifBlank { obj.optString("trackName") }
+            val title = obj.optString("title").ifBlank { obj.optString("name") }
             if (title.isBlank()) continue
 
             val category = obj.optString("category")
                 .ifBlank { obj.optString("type") }
-                .ifBlank { obj.optString("primaryGenreName") }
                 .ifBlank { "Filmes" }
 
             val streams = mutableListOf<StreamOption>()
@@ -302,19 +217,17 @@ class VideoSearchViewModel(application: Application) : AndroidViewModel(applicat
                 }
             }
 
-            for (key in listOf("url", "stream_url", "streamUrl", "video_url", "videoUrl", "m3u8", "mp4", "link")) {
-                val candidate = obj.optString(key)
-                if (candidate.isNotBlank() && candidate.startsWith("http") && streams.none { it.url == candidate }) {
-                    val provider = StreamerProvider.fromUrl(candidate)
-                    streams.add(
-                        StreamOption(
-                            id = UUID.randomUUID().toString(),
-                            label = provider.displayName,
-                            url = candidate,
-                            provider = provider
-                        )
+            val directUrl = obj.optString("url")
+            if (streams.isEmpty() && directUrl.isNotBlank() && directUrl.startsWith("http")) {
+                val provider = StreamerProvider.fromUrl(directUrl)
+                streams.add(
+                    StreamOption(
+                        id = UUID.randomUUID().toString(),
+                        label = provider.displayName,
+                        url = directUrl,
+                        provider = provider
                     )
-                }
+                )
             }
 
             if (streams.isNotEmpty()) {
@@ -336,50 +249,6 @@ class VideoSearchViewModel(application: Application) : AndroidViewModel(applicat
     fun onSearchQueryChanged(query: String) {
         _uiState.update { it.copy(searchQuery = query) }
         applyFilters()
-
-        onlineSearchJob?.cancel()
-        val trimmed = query.trim()
-        if (trimmed.length >= 2) {
-            onlineSearchJob = viewModelScope.launch {
-                delay(350)
-                val current = _uiState.value.searchQuery.trim()
-                if (current.equals(trimmed, ignoreCase = true) && _uiState.value.filteredItems.isEmpty()) {
-                    searchSmartPlayOnline(trimmed)
-                }
-            }
-        }
-    }
-
-    private suspend fun searchSmartPlayOnline(term: String) {
-        _uiState.update {
-            it.copy(
-                isSearchingOnline = true,
-                statusMessage = "Consultando fonte SmartPlay para '$term'..."
-            )
-        }
-
-        val foundItems = withContext(Dispatchers.IO) {
-            querySmartPlayEndpoints(term)
-        }
-
-        if (foundItems.isNotEmpty()) {
-            val existingIds = _uiState.value.allItems.map { it.id }.toSet()
-            val merged = _uiState.value.allItems + foundItems.filterNot { it.id in existingIds }
-            setCatalog(merged)
-            _uiState.update {
-                it.copy(
-                    isSearchingOnline = false,
-                    statusMessage = "${foundItems.size} item(ns) retornado(s) pela fonte SmartPlay"
-                )
-            }
-        } else {
-            _uiState.update {
-                it.copy(
-                    isSearchingOnline = false,
-                    statusMessage = "Nenhum item retornado pela API SmartPlay para '$term'"
-                )
-            }
-        }
     }
 
     fun onCategorySelected(category: String) {
