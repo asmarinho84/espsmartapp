@@ -98,11 +98,22 @@ class VideoSearchViewModel(application: Application) : AndroidViewModel(applicat
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 val conn = (URL(cleanUrl).openConnection() as HttpURLConnection).apply {
+                    instanceFollowRedirects = true
                     connectTimeout = 8000
-                    readTimeout = 10000
-                    setRequestProperty("User-Agent", "Mozilla/5.0 (Android)")
+                    readTimeout = 12000
+                    setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 16) AppleWebKit/537.36")
+                    setRequestProperty("Accept", "application/json, text/plain, */*")
                 }
-                val body = conn.inputStream.bufferedReader(Charsets.UTF_8).readText()
+                val code = conn.responseCode
+                if (code !in 200..299) {
+                    conn.disconnect()
+                    _uiState.update {
+                        it.copy(isImportingList = false, statusMessage = "Servidor retornou HTTP $code ao importar lista.")
+                    }
+                    return@launch
+                }
+
+                val body = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
                 conn.disconnect()
 
                 val parsed = if (cleanUrl.contains(".m3u", true) || body.trimStart().startsWith("#EXTM3U")) {
@@ -113,14 +124,14 @@ class VideoSearchViewModel(application: Application) : AndroidViewModel(applicat
 
                 if (parsed.isEmpty()) {
                     _uiState.update {
-                        it.copy(isImportingList = false, statusMessage = "Nenhum item encontrado na lista.")
+                        it.copy(isImportingList = false, statusMessage = "Nenhum item válido encontrado na lista.")
                     }
                 } else {
                     setCatalog(parsed + _uiState.value.allItems)
                     _uiState.update {
                         it.copy(
                             isImportingList = false,
-                            statusMessage = "${parsed.size} itens importados na lista."
+                            statusMessage = "${parsed.size} itens importados com sucesso."
                         )
                     }
                 }
@@ -128,7 +139,7 @@ class VideoSearchViewModel(application: Application) : AndroidViewModel(applicat
                 _uiState.update {
                     it.copy(
                         isImportingList = false,
-                        statusMessage = "Erro ao importar lista: ${e.message}"
+                        statusMessage = "Erro ao importar lista: ${e.message ?: "falha de rede"}"
                     )
                 }
             }
